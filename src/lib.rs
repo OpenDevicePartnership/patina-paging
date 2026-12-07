@@ -195,17 +195,25 @@ bitflags! {
     }
 }
 
-/// A struct representing a mapped memory region, self-mapped or zero-VA are excluded.
+/// A struct representing a mapped page table entry, self-mapped or zero-VA are excluded.
+///
+/// The entry is either a leaf that maps memory or, when not iterating leaf only,
+/// a table entry that points to a child page table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MappedRegion {
-    /// The starting virtual address of the region, in canonical form.
+    /// The raw value of the page table entry.
+    pub entry: u64,
+    /// True for a leaf entry that maps memory, false for a table entry.
+    pub is_leaf: bool,
+    /// The starting virtual address covered by the entry, in canonical form.
     pub va: u64,
-    /// The physical address the region maps to.
+    /// The physical address the leaf maps to, or the child table base address.
     pub pa: u64,
-    /// The size of the region in bytes.
+    /// The size of the virtual address range covered by the entry, in bytes.
     pub size: u64,
-    /// The effective memory attributes for the region, including restrictions
-    /// inherited from parent table entries.
+    /// The effective memory attributes for the entry, including restrictions
+    /// inherited from parent table entries. For a table entry these are the
+    /// restrictions it passes down to its children.
     pub attributes: MemoryAttributes,
 }
 
