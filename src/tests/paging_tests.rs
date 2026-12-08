@@ -1871,6 +1871,14 @@ fn test_iter_entries_reports_tables_before_children() {
             (true, address + SIZE_2MB, PAGE_SIZE),
             (true, address + SIZE_2MB + PAGE_SIZE, PAGE_SIZE),
         ]);
+        // The zero-VA tables follow the ordinary mapping; the iterator reports their canonical VA.
+        let zero_va =
+            u64::from(arch.get_zero_va(paging_type).unwrap()) | (u64::MAX << paging_type.linear_address_bits());
+        let mut level = root_level;
+        while let Some(child) = level.next_level() {
+            expected.push((false, zero_va, level.entry_va_size()));
+            level = child;
+        }
 
         let all: std::vec::Vec<_> = pt.iter_entries(None, false).collect();
         let shape: std::vec::Vec<_> = all.iter().map(|e| (e.is_leaf, e.va, e.size)).collect();
@@ -1883,8 +1891,8 @@ fn test_iter_entries_reports_tables_before_children() {
 
         let start = address + SIZE_2MB + PAGE_SIZE;
         let seeked: std::vec::Vec<_> = pt.iter_entries(Some(start), false).map(|e| (e.is_leaf, e.va, e.size)).collect();
-        let mut expected_seeked: std::vec::Vec<_> = expected.iter().copied().filter(|e| !e.0 && e.1 <= start).collect();
-        expected_seeked.push((true, start, PAGE_SIZE));
+        let expected_seeked: std::vec::Vec<_> =
+            expected.iter().copied().filter(|&(_, va, size)| va + size > start).collect();
         assert_eq!(seeked, expected_seeked, "a seek must still report the ancestors of the start address");
 
         // Each entry must be the slot at its VA in the table its parent points to.
@@ -1914,18 +1922,36 @@ fn test_iter_entries_reports_tables_before_children() {
 }
 
 #[test]
-fn test_iter_entries_skips_reserved_entries() {
-    // A freshly created table contains only the crate's reserved self-map and
-    // zero-VA entries, which must never be reported as genuine mappings.
+fn test_iter_entries_zero_va_is_visible_only_in_all_entries_mode() {
+    use crate::paging::{PageTableStateWithAddress, get_entry};
+
     all_configs!(|arch, paging_type| {
-        let page_allocator = TestPageAllocator::new(16, paging_type);
+        let root = PageLevel::root_level(paging_type);
+        let page_allocator = TestPageAllocator::new(1 + root.height() as u64, paging_type);
         let pt = PageTableType::new(page_allocator.clone(), paging_type).unwrap();
 
-        assert_eq!(
-            pt.iter_entries(None, true).count(),
-            0,
-            "an unmapped table must yield no regions (self-map/zero-VA skipped)"
-        );
+        assert_eq!(pt.iter_entries(None, true).count(), 0);
+        let mut all = pt.iter_entries(None, false);
+        for page in 1..=root.height() as u64 {
+            let entry = all.next().expect("missing zero-VA table");
+            assert!(!entry.is_leaf);
+            assert_eq!(entry.pa, page_allocator.get_page(page).unwrap() as u64);
+        }
+        assert!(all.next().is_none(), "must not walk the self-map or yield the absent scratch leaf");
+
+        // Populate the scratch leaf as the allocator would, without installing a hardware page table.
+        let zero_va = arch.get_zero_va(paging_type).unwrap();
+        let scratch_pt = page_allocator.get_page(root.height() as u64).unwrap() as u64;
+        let scratch_pa = page_allocator.get_page(0).unwrap() as u64;
+        let table = PageTableStateWithAddress::NotSelfMapped(scratch_pt.into());
+        let leaf =
+            get_entry(&arch, PageLevel::Level1, paging_type, table, zero_va.get_index(PageLevel::Level1)).unwrap();
+        leaf.update_fields(Arch::DEFAULT_ATTRIBUTES, scratch_pa.into(), true, PageLevel::Level1, zero_va).unwrap();
+
+        assert_eq!(pt.iter_entries(None, true).count(), 0, "the populated scratch alias is not a caller mapping");
+        let mut leaves = pt.iter_entries(None, false).filter(|e| e.is_leaf);
+        assert_eq!(leaves.next().map(|e| (e.pa, e.size)), Some((scratch_pa, PAGE_SIZE)));
+        assert!(leaves.next().is_none());
     });
 }
 
