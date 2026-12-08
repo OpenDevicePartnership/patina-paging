@@ -1070,7 +1070,7 @@ impl<Arch: PageTableHal> Iterator for PageTableIterator<'_, Arch> {
             // Skip self-map and zero-VA, when these root entries are this crate's reserved entries.
             if self.skip_reserved_root_entries
                 && level == self.root_level
-                && (index as u64 == SELF_MAP_INDEX || index as u64 == ZERO_VA_INDEX)
+                && (index as u64 == SELF_MAP_INDEX || (self.leaf_only && index as u64 == ZERO_VA_INDEX))
             {
                 continue;
             }
