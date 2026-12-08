@@ -247,7 +247,7 @@ impl TestPageAllocator {
         self.ref_impl.borrow().get_memory_base()
     }
 
-    fn get_page(&self, index: u64) -> Result<*const u64, PtError> {
+    pub(super) fn get_page(&self, index: u64) -> Result<*const u64, PtError> {
         self.ref_impl.borrow().get_page(index)
     }
 }

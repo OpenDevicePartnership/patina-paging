@@ -208,6 +208,10 @@ impl crate::arch::PageTableEntry for PageTableEntryAArch64 {
         self as *const _ as u64
     }
 
+    fn raw(&self) -> u64 {
+        self.into_bits()
+    }
+
     /// return all the memory attributes for the current entry
     fn get_attributes(&self) -> MemoryAttributes {
         let mut attributes = MemoryAttributes::empty();

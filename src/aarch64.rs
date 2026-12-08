@@ -112,11 +112,15 @@ impl<P: PageAllocator> AArch64PageTable<P> {
         self.internal.into_page_table_root()
     }
 
-    /// Returns an iterator over every present leaf mapping in the page table.
+    /// Returns an iterator over the present entries in the page table.
     ///
     /// The iterator performs a depth-first walk of the page table hierarchy,
     /// yielding one [`MappedRegion`] for each present leaf entry. Region
     /// attributes include any restrictions inherited from parent table entries.
+    ///
+    /// When `leaf_only` is false the iterator also yields each table entry,
+    /// before the entries of the child table it points to. Use
+    /// [`MappedRegion::is_leaf`] to tell the two kinds apart.
     ///
     /// `start_address` controls where the walk begins. `None` walks the entire
     /// table from virtual address 0. `Some(addr)` skips ahead so the first
@@ -125,8 +129,8 @@ impl<P: PageAllocator> AArch64PageTable<P> {
     ///
     /// The crate's reserved self-map and zero-VA root entries are skipped so the
     /// iterator only reports genuine mappings.
-    pub fn iter_mapped_regions(&self, start_address: Option<u64>) -> impl Iterator<Item = MappedRegion> + '_ {
-        self.internal.iter_mapped_regions(&self.arch, start_address)
+    pub fn iter_entries(&self, start_address: Option<u64>, leaf_only: bool) -> impl Iterator<Item = MappedRegion> + '_ {
+        self.internal.iter_entries(&self.arch, start_address, leaf_only)
     }
 
     /// Opens a page table manager for the currently active page tables.

@@ -281,6 +281,10 @@ impl crate::arch::PageTableEntry for PageTableEntryX64 {
         self as *const _ as u64
     }
 
+    fn raw(&self) -> u64 {
+        self.into_bits()
+    }
+
     fn unmap(&mut self, va: VirtualAddress) {
         // PageTableEntryX64 is Copy, so we can make a copy to modify and then swap it in
         let mut copy = *self;

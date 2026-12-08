@@ -11,7 +11,7 @@ use log::{Level, LevelFilter, Metadata, Record};
 extern crate std;
 
 use crate::{
-    MemoryAttributes, PageTable, PagingType, PtError,
+    MappedRegion, MemoryAttributes, PageTable, PagingType, PtError,
     aarch64::{AArch64PageTable, PageTableArchAArch64},
     arch::{PageTableEntry, PageTableHal},
     page_allocator::PageAllocatorStub,
@@ -1775,7 +1775,7 @@ fn test_map_large_page_remap_subset_with_same_attributes() {
 }
 
 #[test]
-fn test_iter_mapped_regions_covers_simple_mapping() {
+fn test_iter_entries_covers_simple_mapping() {
     let address = 0;
     let size = 0x400000; // 4MB
 
@@ -1789,7 +1789,7 @@ fn test_iter_mapped_regions_covers_simple_mapping() {
 
         let mut total = 0u64;
         let mut count = 0u64;
-        for region in pt.iter_mapped_regions(None) {
+        for region in pt.iter_entries(None, true) {
             // Every reported region must lie within the mapped range.
             assert!(
                 region.va >= address && (region.va + region.size) <= address + size,
@@ -1809,23 +1809,154 @@ fn test_iter_mapped_regions_covers_simple_mapping() {
 }
 
 #[test]
-fn test_iter_mapped_regions_skips_reserved_entries() {
-    // A freshly created table contains only the crate's reserved self-map and
-    // zero-VA entries, which must never be reported as genuine mappings.
-    all_configs!(|arch, paging_type| {
-        let page_allocator = TestPageAllocator::new(16, paging_type);
-        let pt = PageTableType::new(page_allocator.clone(), paging_type).unwrap();
+fn test_iter_entries_reports_raw_leaf_entry() {
+    let address = 0x40000000u64;
+    let size = SIZE_2MB + 2 * PAGE_SIZE; // a large page plus 4KB pages
 
-        assert_eq!(
-            pt.iter_mapped_regions(None).count(),
-            0,
-            "an unmapped table must yield no regions (self-map/zero-VA skipped)"
-        );
+    all_configs!(|arch, paging_type| {
+        let num_pages = num_page_tables_required::<Arch>(&arch, address, size, paging_type).unwrap();
+        let page_allocator = TestPageAllocator::new(num_pages, paging_type);
+        let mut pt = PageTableType::new(page_allocator.clone(), paging_type).unwrap();
+        pt.map_memory_region(address, size, MemoryAttributes::ReadOnly | Arch::DEFAULT_ATTRIBUTES).unwrap();
+
+        let mapped: std::vec::Vec<_> = pt.iter_entries(None, true).collect();
+        assert!(mapped.iter().any(|m| m.size == SIZE_2MB) && mapped.iter().any(|m| m.size == PAGE_SIZE));
+        let root = pt.into_page_table_root();
+
+        for mapped_entry in mapped {
+            // Walk the tables by hand to the leaf covering this VA and compare the raw descriptor bits.
+            let va = VirtualAddress::new(mapped_entry.va);
+            let mut level = PageLevel::root_level(paging_type);
+            let mut table = root;
+            let leaf = loop {
+                // SAFETY: `table` is a page table base produced by the page table under test.
+                let entries =
+                    unsafe { slice::from_raw_parts(table as *const <Arch as PageTableHal>::PTE, Arch::MAX_ENTRIES) };
+                let entry = &entries[va.get_index(level) as usize];
+                if entry.points_to_pa(level) {
+                    break entry;
+                }
+                table = entry.get_next_address().into();
+                level = level.next_level().unwrap();
+            };
+            assert_ne!(mapped_entry.entry, 0);
+            assert_eq!(mapped_entry.entry, leaf.raw(), "raw entry mismatch for {mapped_entry:#x?}");
+            assert_eq!(mapped_entry.size, level.entry_va_size());
+        }
     });
 }
 
 #[test]
-fn test_iter_mapped_regions_multiple_disjoint() {
+fn test_iter_entries_reports_tables_before_children() {
+    let address = 0x40000000u64;
+    let size = SIZE_2MB + 2 * PAGE_SIZE; // a large page plus 4KB pages
+
+    all_configs!(|arch, paging_type| {
+        let num_pages = num_page_tables_required::<Arch>(&arch, address, size, paging_type).unwrap();
+        let page_allocator = TestPageAllocator::new(num_pages, paging_type);
+        let mut pt = PageTableType::new(page_allocator.clone(), paging_type).unwrap();
+        pt.map_memory_region(address, size, MemoryAttributes::ReadOnly | Arch::DEFAULT_ATTRIBUTES).unwrap();
+
+        let root_level = PageLevel::root_level(paging_type);
+        let mut expected = std::vec::Vec::new();
+        let mut level = root_level;
+        while level != PageLevel::Level2 {
+            let entry_size = level.entry_va_size();
+            expected.push((false, address & !(entry_size - 1), entry_size));
+            level = level.next_level().unwrap();
+        }
+        expected.extend([
+            (true, address, SIZE_2MB),
+            (false, address + SIZE_2MB, SIZE_2MB),
+            (true, address + SIZE_2MB, PAGE_SIZE),
+            (true, address + SIZE_2MB + PAGE_SIZE, PAGE_SIZE),
+        ]);
+        // The zero-VA tables follow the ordinary mapping; the iterator reports their canonical VA.
+        let zero_va =
+            u64::from(arch.get_zero_va(paging_type).unwrap()) | (u64::MAX << paging_type.linear_address_bits());
+        let mut level = root_level;
+        while let Some(child) = level.next_level() {
+            expected.push((false, zero_va, level.entry_va_size()));
+            level = child;
+        }
+
+        let all: std::vec::Vec<_> = pt.iter_entries(None, false).collect();
+        let shape: std::vec::Vec<_> = all.iter().map(|e| (e.is_leaf, e.va, e.size)).collect();
+        assert_eq!(shape, expected, "entries must be reported in pre-order");
+
+        let leaves: std::vec::Vec<_> = all.iter().copied().filter(|e| e.is_leaf).collect();
+        let regions: std::vec::Vec<_> = pt.iter_entries(None, true).collect();
+        assert_eq!(leaves, regions, "leaf entries must match the leaf only walk");
+        assert!(regions.iter().all(|r| r.is_leaf));
+
+        let start = address + SIZE_2MB + PAGE_SIZE;
+        let seeked: std::vec::Vec<_> = pt.iter_entries(Some(start), false).map(|e| (e.is_leaf, e.va, e.size)).collect();
+        let expected_seeked: std::vec::Vec<_> =
+            expected.iter().copied().filter(|&(_, va, size)| va + size > start).collect();
+        assert_eq!(seeked, expected_seeked, "a seek must still report the ancestors of the start address");
+
+        // Each entry must be the slot at its VA in the table its parent points to.
+        let root = pt.into_page_table_root();
+        let mut ancestors: std::vec::Vec<(MappedRegion, PageLevel)> = std::vec::Vec::new();
+        for mapped_entry in all {
+            while ancestors.last().is_some_and(|(p, _)| mapped_entry.va >= p.va + p.size) {
+                ancestors.pop();
+            }
+            let (table, level) = match ancestors.last() {
+                Some((parent, parent_level)) => (parent.pa, parent_level.next_level().unwrap()),
+                None => (root, root_level),
+            };
+            assert_eq!(mapped_entry.size, level.entry_va_size());
+            // SAFETY: `table` is a page table base produced by the page table under test.
+            let entries =
+                unsafe { slice::from_raw_parts(table as *const <Arch as PageTableHal>::PTE, Arch::MAX_ENTRIES) };
+            let slot = &entries[VirtualAddress::new(mapped_entry.va).get_index(level) as usize];
+            assert_eq!(mapped_entry.entry, slot.raw(), "raw entry mismatch for {mapped_entry:#x?}");
+            assert_eq!(mapped_entry.is_leaf, slot.points_to_pa(level));
+            assert_eq!(mapped_entry.pa, u64::from(slot.get_next_address()));
+            if !mapped_entry.is_leaf {
+                ancestors.push((mapped_entry, level));
+            }
+        }
+    });
+}
+
+#[test]
+fn test_iter_entries_zero_va_is_visible_only_in_all_entries_mode() {
+    use crate::paging::{PageTableStateWithAddress, get_entry};
+
+    all_configs!(|arch, paging_type| {
+        let root = PageLevel::root_level(paging_type);
+        let page_allocator = TestPageAllocator::new(1 + root.height() as u64, paging_type);
+        let pt = PageTableType::new(page_allocator.clone(), paging_type).unwrap();
+
+        assert_eq!(pt.iter_entries(None, true).count(), 0);
+        let mut all = pt.iter_entries(None, false);
+        for page in 1..=root.height() as u64 {
+            let entry = all.next().expect("missing zero-VA table");
+            assert!(!entry.is_leaf);
+            assert_eq!(entry.pa, page_allocator.get_page(page).unwrap() as u64);
+        }
+        assert!(all.next().is_none(), "must not walk the self-map or yield the absent scratch leaf");
+
+        // Populate the scratch leaf as the allocator would, without installing a hardware page table.
+        let zero_va = arch.get_zero_va(paging_type).unwrap();
+        let scratch_pt = page_allocator.get_page(root.height() as u64).unwrap() as u64;
+        let scratch_pa = page_allocator.get_page(0).unwrap() as u64;
+        let table = PageTableStateWithAddress::NotSelfMapped(scratch_pt.into());
+        let leaf =
+            get_entry(&arch, PageLevel::Level1, paging_type, table, zero_va.get_index(PageLevel::Level1)).unwrap();
+        leaf.update_fields(Arch::DEFAULT_ATTRIBUTES, scratch_pa.into(), true, PageLevel::Level1, zero_va).unwrap();
+
+        assert_eq!(pt.iter_entries(None, true).count(), 0, "the populated scratch alias is not a caller mapping");
+        let mut leaves = pt.iter_entries(None, false).filter(|e| e.is_leaf);
+        assert_eq!(leaves.next().map(|e| (e.pa, e.size)), Some((scratch_pa, PAGE_SIZE)));
+        assert!(leaves.next().is_none());
+    });
+}
+
+#[test]
+fn test_iter_entries_multiple_disjoint() {
     let region_a = (0x40000000u64, SIZE_2MB); // 1GB base, read-only
     let region_b = (0x80000000u64, SIZE_2MB); // 2GB base, execute-protected
 
@@ -1844,7 +1975,7 @@ fn test_iter_mapped_regions_multiple_disjoint() {
 
         let mut total_a = 0u64;
         let mut total_b = 0u64;
-        for region in pt.iter_mapped_regions(None) {
+        for region in pt.iter_entries(None, true) {
             if region.va >= region_a.0 && region.va < region_a.0 + region_a.1 {
                 assert_eq!(region.attributes, attr_a, "region A attributes mismatch: {region:#x?}");
                 total_a += region.size;
@@ -1862,7 +1993,7 @@ fn test_iter_mapped_regions_multiple_disjoint() {
 }
 
 #[test]
-fn test_iter_mapped_regions_canonicalizes_high_half() {
+fn test_iter_entries_canonicalizes_high_half() {
     // Mapping in the higher half forces the iterator to sign-extend the
     // additively-computed virtual address back into canonical form. x64
     // 5-level paging is used because it cleanly supports a higher-half identity
@@ -1880,7 +2011,7 @@ fn test_iter_mapped_regions_canonicalizes_high_half() {
 
     let mut total = 0u64;
     let mut min_va = u64::MAX;
-    for region in pt.iter_mapped_regions(None) {
+    for region in pt.iter_entries(None, true) {
         assert!(
             region.va >= address && (region.va + region.size) <= address + size,
             "region {region:#x?} escapes the mapped range starting at {address:#x}"
@@ -1894,7 +2025,7 @@ fn test_iter_mapped_regions_canonicalizes_high_half() {
 }
 
 #[test]
-fn test_iter_mapped_regions_reports_reserved_indices_for_foreign_table() {
+fn test_iter_entries_reports_reserved_indices_for_foreign_table() {
     // The iterator only skips the reserved self-map and zero-VA root indices when the root self-map
     // entry actually points back to the page table base (i.e. a table created and self-mapped by this
     // crate). For a page table not created by this crate, those indices may hold genuine mappings and
@@ -1917,7 +2048,7 @@ fn test_iter_mapped_regions_reports_reserved_indices_for_foreign_table() {
 
     // While self-mapped detection holds, the reserved root entries are skipped: only the genuine
     // mapping is reported.
-    let self_mapped_count = pt.iter_mapped_regions(None).count();
+    let self_mapped_count = pt.iter_entries(None, true).count();
     assert_eq!(self_mapped_count, 1, "self-mapped table should report only the genuine mapping");
 
     let base = pt.into_page_table_root();
@@ -1941,7 +2072,7 @@ fn test_iter_mapped_regions_reports_reserved_indices_for_foreign_table() {
     // SAFETY: `base` points to the valid page table constructed above.
     let foreign = unsafe { X64PageTable::from_existing(base, page_allocator.clone(), paging_type).unwrap() };
 
-    let foreign_count = foreign.iter_mapped_regions(None).count();
+    let foreign_count = foreign.iter_entries(None, true).count();
     assert!(
         foreign_count > self_mapped_count,
         "foreign table must report the reserved-index entries instead of skipping them \
@@ -1950,7 +2081,7 @@ fn test_iter_mapped_regions_reports_reserved_indices_for_foreign_table() {
 }
 
 #[test]
-fn test_iter_mapped_regions_start_address_skips_earlier() {
+fn test_iter_entries_start_address_skips_earlier() {
     // Two disjoint mappings. Starting the walk at the second region's base must skip the first
     // region entirely and report only the second.
     let region_a = (0x40000000u64, SIZE_2MB); // 1GB, read-only
@@ -1970,7 +2101,7 @@ fn test_iter_mapped_regions_start_address_skips_earlier() {
         // Starting at region B's base, region A must not appear.
         let mut total_b = 0u64;
         let mut count = 0u64;
-        for region in pt.iter_mapped_regions(Some(region_b.0)) {
+        for region in pt.iter_entries(Some(region_b.0), true) {
             assert!(region.va >= region_b.0, "region {region:#x?} precedes the requested start {:#x}", region_b.0);
             assert_eq!(region.attributes, attr_b, "only region B should be reported: {region:#x?}");
             total_b += region.size;
@@ -1982,7 +2113,7 @@ fn test_iter_mapped_regions_start_address_skips_earlier() {
 }
 
 #[test]
-fn test_iter_mapped_regions_start_within_region() {
+fn test_iter_entries_start_within_region() {
     // A start address that falls inside a mapped region must still report that region; the reported
     // VA may begin before the requested start.
     let address = 0x40000000u64; // 1GB
@@ -1998,7 +2129,7 @@ fn test_iter_mapped_regions_start_within_region() {
 
         // Start one page into the mapping; the containing region must still be reported first.
         let start = address + PAGE_SIZE;
-        let first = pt.iter_mapped_regions(Some(start)).next().expect("expected at least one region");
+        let first = pt.iter_entries(Some(start), true).next().expect("expected at least one region");
         assert!(
             first.va <= start && start < first.va + first.size,
             "first region {first:#x?} must contain the start address {start:#x}"
@@ -2007,7 +2138,7 @@ fn test_iter_mapped_regions_start_within_region() {
 }
 
 #[test]
-fn test_iter_mapped_regions_start_zero_matches_none() {
+fn test_iter_entries_start_zero_matches_none() {
     // Passing Some(0) must behave identically to None: the entire table is walked.
     let address = 0u64;
     let size = 0x400000u64; // 4MB
@@ -2020,15 +2151,15 @@ fn test_iter_mapped_regions_start_zero_matches_none() {
         let attributes = MemoryAttributes::ReadOnly | Arch::DEFAULT_ATTRIBUTES;
         pt.map_memory_region(address, size, attributes).unwrap();
 
-        let none_regions: std::vec::Vec<_> = pt.iter_mapped_regions(None).collect();
-        let some_zero_regions: std::vec::Vec<_> = pt.iter_mapped_regions(Some(0)).collect();
+        let none_regions: std::vec::Vec<_> = pt.iter_entries(None, true).collect();
+        let some_zero_regions: std::vec::Vec<_> = pt.iter_entries(Some(0), true).collect();
         assert!(!none_regions.is_empty(), "expected at least one region");
         assert_eq!(none_regions, some_zero_regions, "Some(0) must match None");
     });
 }
 
 #[test]
-fn test_iter_mapped_regions_start_after_all_mappings_is_empty() {
+fn test_iter_entries_start_after_all_mappings_is_empty() {
     // A start address beyond every mapping must yield no regions.
     let address = 0x40000000u64; // 1GB
     let size = SIZE_2MB;
@@ -2044,7 +2175,7 @@ fn test_iter_mapped_regions_start_after_all_mappings_is_empty() {
         // Begin past the end of the single mapping.
         let start = address + size;
         assert_eq!(
-            pt.iter_mapped_regions(Some(start)).count(),
+            pt.iter_entries(Some(start), true).count(),
             0,
             "no regions should be reported when starting past every mapping"
         );
@@ -2052,7 +2183,7 @@ fn test_iter_mapped_regions_start_after_all_mappings_is_empty() {
 }
 
 #[test]
-fn test_iter_mapped_regions_start_address_high_half() {
+fn test_iter_entries_start_address_high_half() {
     // A canonical higher-half start address must be normalized so the higher-half mapping is still
     // located and reported. x64 5-level paging cleanly supports a higher-half identity mapping here.
     let paging_type = PagingType::Paging5Level;
@@ -2070,7 +2201,7 @@ fn test_iter_mapped_regions_start_address_high_half() {
     // Starting exactly at the higher-half base must report the mapping with a canonical VA.
     let mut total = 0u64;
     let mut count = 0u64;
-    for region in pt.iter_mapped_regions(Some(address)) {
+    for region in pt.iter_entries(Some(address), true) {
         assert!(
             region.va >= address && (region.va + region.size) <= address + size,
             "region {region:#x?} escapes the mapped range starting at {address:#x}"
@@ -2083,7 +2214,7 @@ fn test_iter_mapped_regions_start_address_high_half() {
 }
 
 #[test]
-fn test_iter_mapped_regions_start_seeks_deep_non_root_index() {
+fn test_iter_entries_start_seeks_deep_non_root_index() {
     // Pin down the "seek directly to the target index" behavior at a non-root level. Eight contiguous
     // 2MB pages populate a single L2 table (indices 0..8). Starting five entries in must skip L2[0..5]
     // entirely and land exactly on L2[5], proving the lazy per-level seek works once the traversal
@@ -2101,7 +2232,7 @@ fn test_iter_mapped_regions_start_seeks_deep_non_root_index() {
 
         // Start at the sixth 2MB page; the walk must skip the first five L2 entries and begin at L2[5].
         let start = base + 5 * SIZE_2MB;
-        let regions: std::vec::Vec<_> = pt.iter_mapped_regions(Some(start)).map(|r| (r.va, r.size)).collect();
+        let regions: std::vec::Vec<_> = pt.iter_entries(Some(start), true).map(|r| (r.va, r.size)).collect();
 
         assert_eq!(
             regions.len(),

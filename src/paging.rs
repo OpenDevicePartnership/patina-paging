@@ -906,11 +906,13 @@ impl<P: PageAllocator, Arch: PageTableHal> PageTableInternal<P, Arch> {
         Ok(())
     }
 
-    /// Returns an iterator over every present leaf mapping in the page table.
+    /// Returns an iterator over the present entries in the page table.
     ///
     /// The iterator performs a depth-first walk of the page table hierarchy,
-    /// yielding one [`MappedRegion`] for each present leaf entry. Region
-    /// attributes include any restrictions inherited from parent table entries.
+    /// yielding one [`MappedRegion`] for each present leaf entry. When
+    /// `leaf_only` is false it also yields each table entry, before the entries
+    /// of the child table it points to. Attributes include any restrictions
+    /// inherited from parent table entries.
     ///
     /// `start_address` controls where the walk begins. `None` walks the entire
     /// table from virtual address 0. `Some(addr)` skips ahead so the first
@@ -920,12 +922,13 @@ impl<P: PageAllocator, Arch: PageTableHal> PageTableInternal<P, Arch> {
     ///
     /// The crate's reserved self-map and zero-VA root entries are skipped so the
     /// iterator only reports genuine mappings.
-    pub fn iter_mapped_regions<'a>(
+    pub fn iter_entries<'a>(
         &'a self,
         arch: &'a Arch,
         start_address: Option<u64>,
+        leaf_only: bool,
     ) -> PageTableIterator<'a, Arch> {
-        PageTableIterator::new(arch, self.base, self.paging_type, self.get_state(arch), start_address)
+        PageTableIterator::new(arch, self.base, self.paging_type, self.get_state(arch), start_address, leaf_only)
     }
 }
 
@@ -951,25 +954,41 @@ fn seek_start_index(start_va: u64, base_va: u64, level: PageLevel) -> usize {
     if start_va <= base_va { 0 } else { VirtualAddress::new(start_va).get_index(level) as usize }
 }
 
-/// A depth-first iterator over the present leaf mappings of a page table.
+/// A depth-first iterator over the present mappings of a page table.
+///
+/// When `leaf_only` is true only leaf entries are reported. Otherwise each table
+/// entry is reported before the entries of the child table it points to.
 pub(crate) struct PageTableIterator<'a, Arch: PageTableHal> {
+    /// Architecture used to read page table entries.
     arch: &'a Arch,
+    /// Paging mode of the table being walked.
     paging_type: PagingType,
+    /// Whether tables are read through the self-map or at their physical address.
     state: PageTableState,
+    /// Top level of the hierarchy.
     root_level: PageLevel,
+    /// Skip the crate's reserved self-map and zero-VA root entries.
     skip_reserved_root_entries: bool,
+    /// Report only leaf entries; otherwise also report table entries before their children.
+    leaf_only: bool,
+    /// Address where the walk begins, within the linear address width.
     start_va: u64,
+    /// Traversal stack with one frame per level; the first `depth` frames are in use.
     frames: [WalkFrame; MAX_PAGE_TABLE_DEPTH],
+    /// Number of frames in use; the walk ends when this reaches 0.
     depth: usize,
 }
 
 impl<'a, Arch: PageTableHal> PageTableIterator<'a, Arch> {
+    /// Creates an iterator over the table at `base`, starting at `start_address`
+    /// (or address 0 when `None`). See [`PageTableIterator`] for `leaf_only`.
     fn new(
         arch: &'a Arch,
         base: PhysicalAddress,
         paging_type: PagingType,
         state: PageTableState,
         start_address: Option<u64>,
+        leaf_only: bool,
     ) -> Self {
         let root_level = PageLevel::root_level(paging_type);
 
@@ -1005,6 +1024,7 @@ impl<'a, Arch: PageTableHal> PageTableIterator<'a, Arch> {
             state,
             root_level,
             skip_reserved_root_entries,
+            leaf_only,
             start_va,
             frames: [root_frame; MAX_PAGE_TABLE_DEPTH],
             depth: 1,
@@ -1022,6 +1042,16 @@ impl<'a, Arch: PageTableHal> PageTableIterator<'a, Arch> {
 impl<Arch: PageTableHal> Iterator for PageTableIterator<'_, Arch> {
     type Item = MappedRegion;
 
+    /// Returns the next present entry in a depth-first, pre-order walk.
+    ///
+    /// The walk uses the `frames` stack instead of recursion. Each step reads the
+    /// next index of the top frame, and pops the frame once its table is done.
+    /// Absent entries and skipped reserved root entries are passed over. A leaf
+    /// is returned with its attributes combined with the inherited ones. A table
+    /// entry pushes a frame for its child table, starting at the entry covering
+    /// `start_va`. If `leaf_only` is false the table entry is then returned, and
+    /// the next call continues inside its child. The walk ends when the stack is
+    /// empty.
     fn next(&mut self) -> Option<Self::Item> {
         while self.depth > 0 {
             let frame_idx = self.depth - 1;
@@ -1040,7 +1070,7 @@ impl<Arch: PageTableHal> Iterator for PageTableIterator<'_, Arch> {
             // Skip self-map and zero-VA, when these root entries are this crate's reserved entries.
             if self.skip_reserved_root_entries
                 && level == self.root_level
-                && (index as u64 == SELF_MAP_INDEX || index as u64 == ZERO_VA_INDEX)
+                && (index as u64 == SELF_MAP_INDEX || (self.leaf_only && index as u64 == ZERO_VA_INDEX))
             {
                 continue;
             }
@@ -1069,6 +1099,8 @@ impl<Arch: PageTableHal> Iterator for PageTableIterator<'_, Arch> {
                 let attributes = entry.get_attributes() | frame.inherited;
                 let pa: u64 = entry.get_next_address().into();
                 return Some(MappedRegion {
+                    entry: entry.raw(),
+                    is_leaf: true,
                     va: self.canonicalize(entry_va),
                     pa,
                     size: level.entry_va_size(),
@@ -1090,6 +1122,18 @@ impl<Arch: PageTableHal> Iterator for PageTableIterator<'_, Arch> {
             };
             self.frames[self.depth] = child;
             self.depth += 1;
+
+            // The child frame is already pushed, so the next call continues inside the child table.
+            if !self.leaf_only {
+                return Some(MappedRegion {
+                    entry: entry.raw(),
+                    is_leaf: false,
+                    va: self.canonicalize(entry_va),
+                    pa: child.base.into(),
+                    size: level.entry_va_size(),
+                    attributes: child.inherited,
+                });
+            }
         }
 
         None
@@ -1296,6 +1340,9 @@ mod tests {
         }
         fn entry_ptr_address(&self) -> u64 {
             self as *const Self as u64
+        }
+        fn raw(&self) -> u64 {
+            self.0
         }
         fn dump_entry_header() {
             // Dummy implementation for test
@@ -1514,9 +1561,15 @@ mod tests {
         // `ActiveSelfMapped` branch of the iterator's state handling is still executed.
         let (pt, allocator, arch) = make_table();
 
-        let count =
-            PageTableIterator::<DummyArch>::new(&arch, pt.base, pt.paging_type, PageTableState::ActiveSelfMapped, None)
-                .count();
+        let count = PageTableIterator::<DummyArch>::new(
+            &arch,
+            pt.base,
+            pt.paging_type,
+            PageTableState::ActiveSelfMapped,
+            None,
+            true,
+        )
+        .count();
         assert_eq!(count, 0, "a freshly created table exposes no genuine mappings");
 
         allocator.cleanup();
