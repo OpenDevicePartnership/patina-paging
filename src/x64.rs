@@ -85,12 +85,12 @@ impl<P: PageAllocator> X64PageTable<P> {
     ///
     /// The crate's reserved self-map and zero-VA root entries are skipped so the
     /// iterator only reports genuine mappings.
-    pub fn iter_mapped_regions(
+    pub fn iter_entries(
         &self,
         start_address: Option<u64>,
         leaf_only: bool,
     ) -> impl Iterator<Item = MappedRegion> + '_ {
-        self.internal.iter_mapped_regions(&self.arch, start_address, leaf_only)
+        self.internal.iter_entries(&self.arch, start_address, leaf_only)
     }
 
     /// Opens a page table manager for the currently active page tables.

@@ -922,7 +922,7 @@ impl<P: PageAllocator, Arch: PageTableHal> PageTableInternal<P, Arch> {
     ///
     /// The crate's reserved self-map and zero-VA root entries are skipped so the
     /// iterator only reports genuine mappings.
-    pub fn iter_mapped_regions<'a>(
+    pub fn iter_entries<'a>(
         &'a self,
         arch: &'a Arch,
         start_address: Option<u64>,
