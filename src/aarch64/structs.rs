@@ -6,6 +6,7 @@
 //!
 //! SPDX-License-Identifier: Apache-2.0
 //!
+use super::reg;
 use crate::{
     MemoryAttributes, PtError,
     structs::{PageLevel, PhysicalAddress, VirtualAddress},
@@ -67,7 +68,7 @@ pub struct PageTableEntryAArch64 {
     pub dirty_bit_modifier: bool, // 1 bit  -  DBM
     pub contiguous: bool,         // 1 bit  -  Contiguous
     pub pxn: bool,                // 1 bit  -  Privileged execute never
-    pub uxn: bool,                // 1 bit  -  User execute never
+    pub uxn: bool,                // 1 bit  -  User execute never (XN in the EL2-only regime)
     #[bits(4)]
     pub reserved0: u8,            // 4 bits -  Reserved for software use
     pub pxn_table: bool,           // 1 bit  -  Hierarchical permissions.
@@ -105,7 +106,11 @@ impl PageTableEntryAArch64 {
         }
     }
 
-    fn set_attributes(&mut self, attributes: MemoryAttributes) -> Result<(), PtError> {
+    fn is_execute_protected(&self, dual_regime: bool) -> bool {
+        if dual_regime { self.pxn() } else { self.uxn() }
+    }
+
+    fn set_attributes(&mut self, attributes: MemoryAttributes, dual_regime: bool) -> Result<(), PtError> {
         // This change pretty much follows the GcdAttributeToPageAttribute
         match attributes & MemoryAttributes::CacheAttributesMask {
             MemoryAttributes::Uncached => {
@@ -136,14 +141,9 @@ impl PageTableEntryAArch64 {
             }
         }
 
-        if attributes.contains(MemoryAttributes::ExecuteProtect) {
-            // TODO: need to check if the system in EL2 or EL1
-            self.set_uxn(true);
-            self.set_pxn(false);
-        } else if !attributes.contains(MemoryAttributes::ExecuteProtect) {
-            self.set_uxn(false);
-            self.set_pxn(false);
-        }
+        let execute_protect = attributes.contains(MemoryAttributes::ExecuteProtect);
+        self.set_uxn(execute_protect);
+        self.set_pxn(execute_protect && dual_regime);
 
         if attributes.contains(MemoryAttributes::ReadOnly) {
             self.set_access_permission(2);
@@ -185,7 +185,7 @@ impl crate::arch::PageTableEntry for PageTableEntryAArch64 {
         copy.set_valid(true);
 
         // update the memory attributes irrespective of new or old page table
-        copy.set_attributes(attributes)?;
+        copy.set_attributes(attributes, reg::get_current_el().uses_dual_translation_regime())?;
 
         // set_attributes sets that this is a block entry, so we need to
         // set this if we are a table entry
@@ -231,7 +231,7 @@ impl crate::arch::PageTableEntry for PageTableEntryAArch64 {
                 attributes |= MemoryAttributes::ReadOnly;
             }
 
-            if self.uxn() {
+            if self.is_execute_protected(reg::get_current_el().uses_dual_translation_regime()) {
                 attributes |= MemoryAttributes::ExecuteProtect;
             }
         }
@@ -246,10 +246,11 @@ impl crate::arch::PageTableEntry for PageTableEntryAArch64 {
     fn get_inheritable_attributes(&self) -> MemoryAttributes {
         let mut attributes = MemoryAttributes::empty();
 
-        // UXNTable: if set, all child entries are execute-never at EL0
-        // PXNTable: if set, all child entries are execute-never at EL1/EL2
-        // Either restriction means the page is effectively not executable.
-        if self.uxn_table() || self.pxn_table() {
+        // Bit 60 is XNTable in the EL2-only regime. In a dual regime,
+        // PXNTable (bit 59) restricts privileged execution.
+        let execute_protected =
+            if reg::get_current_el().uses_dual_translation_regime() { self.pxn_table() } else { self.uxn_table() };
+        if execute_protected {
             attributes |= MemoryAttributes::ExecuteProtect;
         }
 
@@ -314,8 +315,7 @@ impl crate::arch::PageTableEntry for PageTableEntryAArch64 {
             // AP[2] selects read-only when set, at every exception level.
             if self.access_permission() & 0b10 == 0 { 'W' } else { 'R' },
             if self.access_flag() { 'A' } else { '_' },
-            // In the EL2 translation scheme UXN is the XN bit and is the only execute permission bit.
-            if self.uxn() { 'X' } else { 'E' },
+            if self.is_execute_protected(reg::get_current_el().uses_dual_translation_regime()) { 'X' } else { 'E' },
             if self.valid() { 'V' } else { '_' },
             u64::from(va),
             u64::from(va.round_up(level)),
@@ -385,7 +385,7 @@ mod tests {
     fn test_set_attributes_invalid() {
         let mut desc = PageTableEntryAArch64::new();
         let attrs = MemoryAttributes::from_bits_truncate(0xFFFF_FFFF); // invalid bits
-        let res = desc.set_attributes(attrs);
+        let res = desc.set_attributes(attrs, false);
         assert!(res.is_err());
     }
 
@@ -393,16 +393,35 @@ mod tests {
     fn test_set_attributes_execute_protect() {
         let mut desc = PageTableEntryAArch64::new();
         let attrs = MemoryAttributes::Writeback | MemoryAttributes::ExecuteProtect;
-        desc.set_attributes(attrs).unwrap();
-        assert!(desc.uxn());
-        assert!(!desc.pxn());
+        for dual_regime in [false, true] {
+            desc.set_attributes(attrs, dual_regime).unwrap();
+            assert!(desc.uxn());
+            assert_eq!(desc.pxn(), dual_regime);
+            assert!(desc.is_execute_protected(dual_regime));
+
+            desc.set_attributes(MemoryAttributes::Writeback, dual_regime).unwrap();
+            assert!(!desc.uxn());
+            assert!(!desc.pxn());
+        }
+    }
+
+    #[test]
+    fn test_get_privileged_execute_protect_in_dual_regime() {
+        let mut desc = PageTableEntryAArch64::new().with_uxn(true);
+        assert!(desc.is_execute_protected(false));
+        assert!(!desc.is_execute_protected(true));
+
+        desc.set_uxn(false);
+        desc.set_pxn(true);
+        assert!(!desc.is_execute_protected(false));
+        assert!(desc.is_execute_protected(true));
     }
 
     #[test]
     fn test_set_attributes_readonly() {
         let mut desc = PageTableEntryAArch64::new();
         let attrs = MemoryAttributes::Writeback | MemoryAttributes::ReadOnly;
-        desc.set_attributes(attrs).unwrap();
+        desc.set_attributes(attrs, false).unwrap();
         assert_eq!(desc.access_permission(), 2);
     }
 
@@ -410,7 +429,7 @@ mod tests {
     fn test_set_attributes_readprotect() {
         let mut desc = PageTableEntryAArch64::new();
         let attrs = MemoryAttributes::Writeback | MemoryAttributes::ReadProtect;
-        desc.set_attributes(attrs).unwrap();
+        desc.set_attributes(attrs, false).unwrap();
         assert!(!desc.valid());
     }
 
@@ -448,10 +467,10 @@ mod tests {
     fn test_set_attributes_uncached_execute_protect_error() {
         let mut desc = PageTableEntryAArch64::new();
         let attrs = MemoryAttributes::Uncached;
-        let res = desc.set_attributes(attrs);
+        let res = desc.set_attributes(attrs, false);
         assert!(matches!(res, Err(PtError::IncompatibleMemoryAttributes)));
 
-        let res = desc.set_attributes(attrs | MemoryAttributes::ExecuteProtect);
+        let res = desc.set_attributes(attrs | MemoryAttributes::ExecuteProtect, false);
         assert!(res.is_ok());
     }
 
@@ -459,7 +478,7 @@ mod tests {
     fn test_set_attributes_with_multiple_cache_attrs() {
         let mut desc = PageTableEntryAArch64::new();
         let attrs = MemoryAttributes::Uncached | MemoryAttributes::WriteCombining;
-        let res = desc.set_attributes(attrs);
+        let res = desc.set_attributes(attrs, false);
         assert!(matches!(res, Err(PtError::IncompatibleMemoryAttributes)));
     }
 }

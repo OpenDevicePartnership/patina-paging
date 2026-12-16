@@ -16,6 +16,9 @@ use crate::structs::{PAGE_SIZE, PhysicalAddress};
 /// SCTLR Bit 0 (M) indicates stage 1 address translation is enabled.
 const SCTLR_M_ENABLE: u64 = 0x1;
 
+/// HCR_EL2 Bit 34 (E2H) selects the EL2&0 translation regime at EL2.
+const HCR_E2H: u64 = 1 << 34;
+
 /// This crate only support AArch64 exception levels EL1 and EL2.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ExceptionLevel {
@@ -51,6 +54,19 @@ macro_rules! read_sysreg {
     }
     _value
   }};
+}
+
+impl ExceptionLevel {
+    // Determine if the current exception level uses a dual translation regime (EL1&0 or EL2&0).
+    pub(crate) fn uses_dual_translation_regime(&self) -> bool {
+        // HCR_EL2 cannot be read from EL1, but the EL1&0 translation regime has the same semantics as the
+        // EL2&0 regime for our purposes, so we report a dual scheme here. At EL2, use the existing E2H state,
+        // including on CPUs where the bit is RES1.
+        match self {
+            Self::EL1 => true,
+            Self::EL2 => read_sysreg!("hcr_el2", 0) & HCR_E2H != 0,
+        }
+    }
 }
 
 pub(crate) enum CpuFlushType {
