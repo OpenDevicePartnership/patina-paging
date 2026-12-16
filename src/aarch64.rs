@@ -28,16 +28,16 @@ mod tests;
 
 const MAX_VA_BITS: u64 = 48;
 
-/// Bits that are reserved and should be set to 1 in the TCR_EL2 register.
+/// Bits that are reserved and should be set to 1 in TCR_EL2 when E2H is clear.
 const TCR_EL2_RES1_BITS: u64 = (1 << 31) | (1 << 23);
 
 const TCR_EL2_PS_SHIFT: u64 = 16;
 
-const TCR_EL1_IPS_SHIFT: u64 = 32;
+const TCR_DUAL_IPS_SHIFT: u64 = 32;
 
-const TCR_EL1_TG1_16KB: u64 = 1 << 30;
+const TCR_DUAL_TG1_4KB: u64 = 0b10 << 30;
 
-const TCR_EL1_ED1: u64 = 1 << 23;
+const TCR_DUAL_EPD1: u64 = 1 << 23;
 
 const TCR_SH0_INNER_SHAREABLE: u64 = 0b11 << 12;
 
@@ -67,15 +67,23 @@ const MAIR: u64 = (0x44 << 8) | (0xBB << 16) | (0xFF << 24);
 /// us to use the self map beyond PA space (depending on platform)
 const TCR_T0SZ_48_BIT_VA: u64 = 16;
 
-/// Default TCR_EL2 with 48-bit VA space.
+/// Default TCR_EL2 with E2H clear and a 48-bit VA space.
 const TCR_EL2_DEFAULTS: u64 =
     TCR_ORGN0_WB_WA | TCR_IRGN0_WB_WA | TCR_SH0_INNER_SHAREABLE | TCR_EL2_RES1_BITS | TCR_T0SZ_48_BIT_VA;
 
-/// Default TCR_EL1 with 48-bit VA space.
+/// Default TCR for EL1 or EL2 with E2H set. Use only TTBR0 with a 48-bit VA space.
 ///
 /// Due to Cortex-A57 erratum 822227 we must set TG1[1] == 1, regardless of EPD1.
-const TCR_EL1_DEFAULTS: u64 =
-    TCR_ORGN0_WB_WA | TCR_IRGN0_WB_WA | TCR_SH0_INNER_SHAREABLE | TCR_T0SZ_48_BIT_VA | TCR_EL1_TG1_16KB | TCR_EL1_ED1;
+const TCR_DUAL_DEFAULTS: u64 =
+    TCR_ORGN0_WB_WA | TCR_IRGN0_WB_WA | TCR_SH0_INNER_SHAREABLE | TCR_T0SZ_48_BIT_VA | TCR_DUAL_TG1_4KB | TCR_DUAL_EPD1;
+
+fn translation_control(tcr_ps: u64, dual_regime: bool) -> u64 {
+    if dual_regime {
+        TCR_DUAL_DEFAULTS | (tcr_ps << TCR_DUAL_IPS_SHIFT)
+    } else {
+        TCR_EL2_DEFAULTS | (tcr_ps << TCR_EL2_PS_SHIFT)
+    }
+}
 
 pub struct AArch64PageTable<P: PageAllocator> {
     arch: PageTableArchAArch64,
@@ -303,12 +311,12 @@ impl PageTableHal for PageTableArchAArch64 {
             return Err(PtError::InvalidParameter);
         };
 
-        let tcr = match exception_level {
-            ExceptionLevel::EL2 => TCR_EL2_DEFAULTS | (tcr_ps << TCR_EL2_PS_SHIFT),
-            ExceptionLevel::EL1 => TCR_EL1_DEFAULTS | (tcr_ps << TCR_EL1_IPS_SHIFT),
-        };
+        let dual_regime = exception_level.uses_dual_translation_regime();
+        let tcr = translation_control(tcr_ps, dual_regime);
 
-        log::info!("Installing page table. TTBR0: {base:#x} TCR: {tcr:#x} MAIR: {MAIR:#x}");
+        log::info!(
+            "Installing page table at {exception_level:?} (dual regime: {dual_regime}). TTBR0: {base:#x} TCR: {tcr:#x} MAIR: {MAIR:#x}"
+        );
 
         // SAFETY: The caller guarantees that base points to a valid, properly
         // constructed page table and that identity-mapping is in place.
@@ -359,6 +367,13 @@ impl PageTableHal for PageTableArchAArch64 {
 mod hal_tests {
     use super::*;
     use crate::{page_allocator::PageAllocatorStub, structs::PageLevel};
+
+    #[test]
+    fn test_translation_control_uses_regime_specific_physical_address_size() {
+        // 48-bit physical addresses: PS is bits [18:16], IPS is bits [34:32].
+        assert_eq!(translation_control(TCR_PS_256TB, false), 0x8085_3510);
+        assert_eq!(translation_control(TCR_PS_256TB, true), 0x0005_8080_3510);
+    }
 
     #[test]
     fn test_paging_type_supported() {
